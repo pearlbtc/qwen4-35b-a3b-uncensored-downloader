@@ -14,7 +14,7 @@ REPO = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
 BASE = f"https://huggingface.co/{REPO}/resolve/main/"
 OUT = os.path.dirname(os.path.abspath(__file__))
 PART = 32 * 1024 * 1024   # 每片 32 MB
-WORKERS = 16
+WORKERS = 8               # 8 路并发：实测 1.15MB/s，16 路会打爆本机代理返回 502
 
 FILES = [
     ("Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
@@ -76,21 +76,32 @@ def download(name, size, expect):
     pending = sum(1 for t in tasks if not (os.path.exists(t[3]) and os.path.getsize(t[3]) == t[2] - t[1] + 1))
     print(f"[下载] {name}  {size/1024**3:.2f} GB / {n} 片 (待下 {pending})", flush=True)
 
-    done = n - pending
-    failed = False
-    last = 0
-    with ThreadPoolExecutor(WORKERS) as ex:
-        futs = [ex.submit(fetch_part, t) for t in tasks]
-        for fu in as_completed(futs):
-            if not fu.result():
-                failed = True
-            done += 1
-            now = time.time()
-            if now - last >= 30:
-                print(f"  {done}/{n} 片  {done*PART/1024**3:.2f} GB", flush=True)
-                last = now
-    if failed:
-        print(f"[未完成] {name}，重跑本脚本可续传", flush=True)
+    def remaining():
+        return [t for t in tasks
+                if not (os.path.exists(t[3]) and os.path.getsize(t[3]) == t[2] - t[1] + 1)]
+
+    for rnd in range(1, 21):
+        todo = remaining()
+        if not todo:
+            break
+        print(f"  第 {rnd} 轮：待下 {len(todo)} 片", flush=True)
+        last = 0
+        with ThreadPoolExecutor(WORKERS) as ex:
+            futs = [ex.submit(fetch_part, t) for t in todo]
+            for fu in as_completed(futs):
+                fu.result()
+                now = time.time()
+                if now - last >= 30:
+                    got = n - len(remaining())
+                    print(f"  {got}/{n} 片  {got*PART/1024**3:.2f} GB", flush=True)
+                    last = now
+        left = len(remaining())
+        if left:
+            print(f"  本轮结束，剩 {left} 片，10 秒后重试", flush=True)
+            time.sleep(10)
+
+    if remaining():
+        print(f"[未完成] {name}：剩 {len(remaining())} 片，重跑本脚本可续传", flush=True)
         return False
 
     print(f"  合并中...", flush=True)
